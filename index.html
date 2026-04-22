@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PiP Fun Broadcast Demo</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,600;9..144,700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="backdrop" aria-hidden="true"></div>
+    <main class="shell">
+      <section class="hero">
+        <p class="eyebrow">Service Worker + WebM + Picture-in-Picture</p>
+        <h1>Browser graphics, dressed up as a video file.</h1>
+        <p class="lede">
+          The canvas on the left is fully synthetic. The video on the right points
+          at a service-worker route that behaves like a real <code>.webm</code>
+          file while the page keeps feeding it fresh encoded chunks. There is also
+          a second experimental path that uses the Screen Capture API to grab this
+          tab and isolate the <code>Source Canvas</code>.
+        </p>
+
+        <div class="controls">
+          <button id="startButton" class="primary">Worker Stream</button>
+          <button id="screenButton" class="accent">Screen Capture Canvas</button>
+          <button id="pipButton">Open PiP</button>
+          <button id="resetButton">Rebuild Stream</button>
+        </div>
+
+        <dl class="status-grid">
+          <div>
+            <dt>Mode</dt>
+            <dd id="modeValue">idle</dd>
+          </div>
+          <div>
+            <dt>Stream Path</dt>
+            <dd id="pathValue">pending</dd>
+          </div>
+          <div>
+            <dt>Worker</dt>
+            <dd id="workerValue">not registered</dd>
+          </div>
+          <div>
+            <dt>Recorder</dt>
+            <dd id="recorderValue">waiting</dd>
+          </div>
+          <div>
+            <dt>Canvas FPS</dt>
+            <dd id="fpsValue">warming</dd>
+          </div>
+        </dl>
+
+        <p id="statusMessage" class="status-message">
+          Serve this directory on <code>localhost</code>, then start the stream.
+        </p>
+      </section>
+
+      <section class="stage-grid">
+        <article class="panel">
+          <header class="panel-head">
+            <span>Source Canvas</span>
+            <span>Synthetic render</span>
+          </header>
+          <canvas id="sourceCanvas" width="960" height="540"></canvas>
+        </article>
+
+        <article class="panel">
+          <header class="panel-head">
+            <span>Video Target</span>
+            <span><code>&lt;video src="/generated/live.webm"&gt;</code></span>
+          </header>
+          <video
+            id="streamVideo"
+            muted
+            autoplay
+            playsinline
+            controls
+            preload="auto"
+          ></video>
+        </article>
+      </section>
+
+      <section class="notes">
+        <p>
+          The default path is the service-worker-backed URL. If the browser
+          refuses to decode the live WebM stream, the demo falls back to the
+          direct canvas <code>MediaStream</code> so PiP still works. That path
+          now includes a generated C-major sine-wave beep track.
+        </p>
+        <p>
+          The screen-capture path is Chromium-only in practice. For the clean
+          result, choose <code>This Tab</code> in the picker so the browser can
+          apply element or region capture to the canvas.
+        </p>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
