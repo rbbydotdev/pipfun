@@ -25,11 +25,9 @@ const state = {
   fpsSampleTime: 0,
   sourceStream: null,
   displayStream: null,
-  audioContext: null,
-  audioDestination: null,
-  synthBus: null,
-  audioLoopId: 0,
-  scaleIndex: 0,
+  workerVideoTrack: null,
+  rendererWorker: null,
+  rendererReady: null,
   registration: null,
   controller: null,
   recorder: null,
@@ -43,6 +41,7 @@ const state = {
   tearingDown: false,
   playbackMode: "idle",
   activeStartMode: "idle",
+  renderSource: "page",
 };
 
 const RECORDER_CANDIDATES = [
@@ -50,9 +49,6 @@ const RECORDER_CANDIDATES = [
   "video/webm;codecs=vp8",
   "video/webm",
 ];
-const C_MAJOR_SCALE = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
-const BEEP_INTERVAL_MS = 360;
-const BEEP_DURATION_SECONDS = 0.22;
 
 initialize();
 
@@ -163,13 +159,18 @@ async function createSourceStream() {
   }
 
   const canvasStream = sourceCanvas.captureStream(30);
-  const audioTrack = await ensureSynthAudioTrack();
+  state.sourceStream = new MediaStream([...canvasStream.getVideoTracks()]);
 
-  state.sourceStream = new MediaStream([
-    ...canvasStream.getVideoTracks(),
-    audioTrack,
-  ]);
+  return state.sourceStream;
+}
 
+async function createWorkerSourceStream() {
+  if (state.sourceStream) {
+    return state.sourceStream;
+  }
+
+  const videoTrack = await ensureRendererWorkerTrack();
+  state.sourceStream = new MediaStream([videoTrack]);
   return state.sourceStream;
 }
 
@@ -242,11 +243,12 @@ async function startWorkerStream() {
 
   state.starting = true;
   state.activeStartMode = "worker";
+  state.renderSource = "worker";
   updateControls();
-  setStatus("Preparing the canvas capture stream.");
+  setStatus("Preparing the renderer worker and capture stream.");
 
   try {
-    await createSourceStream();
+    await createWorkerSourceStream();
     state.mimeType = pickRecorderMimeType();
 
     if (!state.mimeType) {
@@ -283,7 +285,7 @@ async function startWorkerStream() {
     });
 
     state.recorder.start(250);
-    setMetric(recorderValue, `${state.mimeType} + synth audio / 250ms chunks`);
+    setMetric(recorderValue, `${state.mimeType} / 250ms chunks`);
     setStatus("Encoding the first chunk before attaching the video element to the worker URL.");
 
     await withTimeout(state.firstChunkGate.promise, 3200, "The first encoded chunk never arrived.");
@@ -291,7 +293,7 @@ async function startWorkerStream() {
 
     state.running = true;
     setMetric(modeValue, state.playbackMode);
-    setStatus("The video element is live. Open Picture-in-Picture to float it above the desktop.");
+    setStatus("The video element is live. Frames are being rendered in the dedicated worker and served through the fake video URL.");
   } catch (error) {
     console.warn("Falling back to direct MediaStream:", error);
     await fallbackToDirectStream(error);
@@ -382,25 +384,30 @@ async function attachMediaStream(stream) {
 }
 
 async function fallbackToDirectStream(reason) {
-  await createSourceStream();
+  state.renderSource = "page";
 
   if (state.recorder && state.recorder.state !== "inactive") {
     state.recorder.stop();
   }
 
   safePostToWorker({ type: "stream-end", streamId: state.streamId });
+  stopStream(state.sourceStream);
+  state.sourceStream = null;
+  state.workerVideoTrack = null;
+  await stopRendererWorker();
+  await createSourceStream();
 
   state.playbackMode = "direct MediaStream fallback";
   setMetric(modeValue, state.playbackMode);
-  setMetric(pathValue, "canvas.captureStream() + web audio");
+  setMetric(pathValue, "canvas.captureStream()");
   setMetric(workerValue, "worker route bypassed");
-  setMetric(recorderValue, "bypassed + synth audio");
+  setMetric(recorderValue, "bypassed");
 
   await attachMediaStream(state.sourceStream);
 
   state.running = true;
   setStatus(
-    `The service-worker path was not accepted by this browser (${reason.message}). The demo switched to the direct canvas MediaStream and kept the C-major beep track live so PiP still works.`,
+    `The service-worker path was not accepted by this browser (${reason.message}). The demo switched to the direct canvas MediaStream so PiP still works.`,
   );
 }
 
@@ -437,13 +444,14 @@ async function teardownStream() {
 
     stopStream(state.displayStream);
     stopStream(state.sourceStream);
-    await stopSynthAudio();
+    await stopRendererWorker();
 
     resetVideoElement(streamVideo);
     resetVideoElement(pipVideo);
 
     state.sourceStream = null;
     state.displayStream = null;
+    state.workerVideoTrack = null;
     state.recorder = null;
     state.streamId = "";
     state.streamPath = "";
@@ -453,6 +461,7 @@ async function teardownStream() {
     state.running = false;
     state.playbackMode = "idle";
     state.activeStartMode = "idle";
+    state.renderSource = "page";
 
     setMetric(modeValue, "idle");
     setMetric(pathValue, "pending");
@@ -496,115 +505,104 @@ async function handleRecorderChunk(event) {
     });
 }
 
-async function ensureSynthAudioTrack() {
-  const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
-
-  if (!AudioContextCtor) {
-    throw new Error("This browser does not support the Web Audio API needed for the beep track.");
+async function ensureRendererWorkerTrack() {
+  if (state.workerVideoTrack) {
+    return state.workerVideoTrack;
   }
 
-  if (!state.audioContext) {
-    const audioContext = new AudioContextCtor();
-    const audioDestination = audioContext.createMediaStreamDestination();
-    const synthBus = audioContext.createGain();
-    const streamGain = audioContext.createGain();
+  const ready = deferred();
+  const worker = new Worker(new URL("./renderer-worker.js", import.meta.url), {
+    type: "module",
+  });
 
-    synthBus.gain.value = 1;
-    streamGain.gain.value = 0.9;
+  state.rendererWorker = worker;
+  state.rendererReady = ready;
 
-    synthBus.connect(streamGain);
-    streamGain.connect(audioDestination);
+  worker.addEventListener("message", handleRendererWorkerMessage);
+  worker.addEventListener("error", handleRendererWorkerError);
+  worker.postMessage({
+    type: "start",
+    width: sourceCanvas.width,
+    height: sourceCanvas.height,
+    frameRate: 30,
+    previewEvery: 1,
+  });
 
-    state.audioContext = audioContext;
-    state.audioDestination = audioDestination;
-    state.synthBus = synthBus;
-    state.scaleIndex = 0;
-    startScaleLoop();
-  }
-
-  if (state.audioContext.state === "suspended") {
-    try {
-      await state.audioContext.resume();
-    } catch (error) {
-      console.warn("AudioContext resume was blocked:", error);
-    }
-  }
-
-  const [audioTrack] = state.audioDestination.stream.getAudioTracks();
-
-  if (!audioTrack) {
-    throw new Error("The generated beep track did not produce an audio stream.");
-  }
-
-  return audioTrack;
+  return withTimeout(ready.promise, 4000, "Renderer worker did not produce a video track.");
 }
 
-function startScaleLoop() {
-  if (state.audioLoopId) {
+function handleRendererWorkerMessage(event) {
+  const data = event.data || {};
+
+  if (data.type === "video-track") {
+    state.workerVideoTrack = data.track;
+    if (state.rendererReady) {
+      state.rendererReady.resolve(data.track);
+      state.rendererReady = null;
+    }
     return;
   }
 
-  const tick = () => {
-    if (!state.audioContext || state.audioContext.state === "closed") {
-      state.audioLoopId = 0;
+  if (data.type === "preview-frame") {
+    renderWorkerPreviewFrame(data.bitmap);
+    return;
+  }
+
+  if (data.type === "error") {
+    const error = new Error(data.message || "Renderer worker failed.");
+    if (state.rendererReady) {
+      state.rendererReady.reject(error);
+      state.rendererReady = null;
       return;
     }
 
-    playScaleBeep();
-    state.audioLoopId = window.setTimeout(tick, BEEP_INTERVAL_MS);
-  };
-
-  tick();
+    console.error(error);
+    setStatus(`Renderer worker error: ${error.message}`);
+  }
 }
 
-function playScaleBeep() {
-  if (!state.audioContext || !state.synthBus) {
+function handleRendererWorkerError(event) {
+  const error = new Error(event.message || "Renderer worker crashed.");
+
+  if (state.rendererReady) {
+    state.rendererReady.reject(error);
+    state.rendererReady = null;
     return;
   }
 
-  const now = state.audioContext.currentTime + 0.01;
-  const note = C_MAJOR_SCALE[state.scaleIndex % C_MAJOR_SCALE.length];
-  const oscillator = state.audioContext.createOscillator();
-  const noteGain = state.audioContext.createGain();
-
-  oscillator.type = "sine";
-  oscillator.frequency.setValueAtTime(note, now);
-
-  noteGain.gain.setValueAtTime(0.0001, now);
-  noteGain.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
-  noteGain.gain.exponentialRampToValueAtTime(0.0001, now + BEEP_DURATION_SECONDS);
-
-  oscillator.connect(noteGain);
-  noteGain.connect(state.synthBus);
-
-  oscillator.start(now);
-  oscillator.stop(now + BEEP_DURATION_SECONDS + 0.03);
-  oscillator.addEventListener("ended", () => {
-    oscillator.disconnect();
-    noteGain.disconnect();
-  });
-
-  state.scaleIndex += 1;
+  console.error(error);
+  setStatus(`Renderer worker error: ${error.message}`);
 }
 
-async function stopSynthAudio() {
-  if (state.audioLoopId) {
-    window.clearTimeout(state.audioLoopId);
-    state.audioLoopId = 0;
+function renderWorkerPreviewFrame(bitmap) {
+  if (!bitmap) {
+    return;
   }
 
-  if (state.audioContext) {
-    const context = state.audioContext;
-    state.audioContext = null;
-    state.audioDestination = null;
-    state.synthBus = null;
-    state.scaleIndex = 0;
-
-    try {
-      await context.close();
-    } catch (error) {
-      console.warn("AudioContext close failed:", error);
+  try {
+    if (state.renderSource === "worker") {
+      ctx.clearRect(0, 0, sourceCanvas.width, sourceCanvas.height);
+      ctx.drawImage(bitmap, 0, 0, sourceCanvas.width, sourceCanvas.height);
+      noteRenderedFrame(performance.now());
     }
+  } finally {
+    if (typeof bitmap.close === "function") {
+      bitmap.close();
+    }
+  }
+}
+
+async function stopRendererWorker() {
+  if (state.rendererWorker) {
+    state.rendererWorker.removeEventListener("message", handleRendererWorkerMessage);
+    state.rendererWorker.removeEventListener("error", handleRendererWorkerError);
+    state.rendererWorker.terminate();
+    state.rendererWorker = null;
+  }
+
+  if (state.rendererReady) {
+    state.rendererReady.reject(new Error("Renderer worker stopped."));
+    state.rendererReady = null;
   }
 }
 
@@ -789,7 +787,28 @@ function compactPath(urlString) {
   return `${url.pathname}${url.search}`;
 }
 
+function noteRenderedFrame(timestamp) {
+  state.fpsFrameCount += 1;
+
+  if (!state.fpsSampleTime) {
+    state.fpsSampleTime = timestamp;
+    return;
+  }
+
+  if (timestamp - state.fpsSampleTime > 600) {
+    const fps = (state.fpsFrameCount * 1000) / (timestamp - state.fpsSampleTime);
+    setMetric(fpsValue, `${fps.toFixed(1)} fps`);
+    state.fpsFrameCount = 0;
+    state.fpsSampleTime = timestamp;
+  }
+}
+
 function renderFrame(timestamp) {
+  if (state.renderSource === "worker") {
+    state.animationFrame = requestAnimationFrame(renderFrame);
+    return;
+  }
+
   const t = timestamp * 0.001;
   const { width, height } = sourceCanvas;
 
@@ -809,16 +828,7 @@ function renderFrame(timestamp) {
   drawLabels(t, width, height);
   drawScanlines(width, height);
 
-  state.fpsFrameCount += 1;
-
-  if (!state.fpsSampleTime) {
-    state.fpsSampleTime = timestamp;
-  } else if (timestamp - state.fpsSampleTime > 600) {
-    const fps = (state.fpsFrameCount * 1000) / (timestamp - state.fpsSampleTime);
-    setMetric(fpsValue, `${fps.toFixed(1)} fps`);
-    state.fpsFrameCount = 0;
-    state.fpsSampleTime = timestamp;
-  }
+  noteRenderedFrame(timestamp);
 
   state.animationFrame = requestAnimationFrame(renderFrame);
 }
