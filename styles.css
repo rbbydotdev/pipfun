@@ -100,6 +100,72 @@ code {
   flex-wrap: wrap;
   gap: 0.85rem;
   margin: 2rem 0 1.5rem;
+  align-items: stretch;
+}
+
+.stream-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.8rem;
+  min-height: 3.45rem;
+  padding: 0.8rem 1.1rem 0.8rem 0.95rem;
+  border-radius: 999px;
+  border: 1px solid rgba(115, 214, 255, 0.24);
+  background:
+    linear-gradient(135deg, rgba(255, 255, 255, 0.05), rgba(115, 214, 255, 0.08)),
+    rgba(255, 255, 255, 0.03);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.24);
+  backdrop-filter: blur(18px);
+}
+
+.stream-badge__dot {
+  --pulse-color: rgba(115, 214, 255, 0.44);
+  width: 0.8rem;
+  height: 0.8rem;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--cool);
+  box-shadow: 0 0 0 0 var(--pulse-color);
+  animation: statusPulse 1.15s ease-out infinite;
+}
+
+.stream-badge__eyebrow,
+.stream-badge__value {
+  display: block;
+  text-transform: uppercase;
+}
+
+.stream-badge__eyebrow {
+  color: var(--muted);
+  font-size: 0.66rem;
+  letter-spacing: 0.16em;
+}
+
+.stream-badge__value {
+  font-size: 0.88rem;
+  letter-spacing: 0.12em;
+  color: var(--text);
+}
+
+.stream-badge[data-state="warming"] .stream-badge__dot {
+  --pulse-color: rgba(255, 143, 67, 0.42);
+  background: var(--hot);
+}
+
+.stream-badge[data-state="live"] .stream-badge__dot {
+  --pulse-color: rgba(206, 249, 125, 0.38);
+  background: var(--lime);
+}
+
+.stream-badge[data-state="fallback"] .stream-badge__dot {
+  --pulse-color: rgba(115, 214, 255, 0.42);
+  background: var(--cool);
+}
+
+.stream-badge[data-state="idle"] .stream-badge__dot,
+.stream-badge[data-state="error"] .stream-badge__dot {
+  --pulse-color: rgba(255, 107, 107, 0.42);
+  background: #ff6b6b;
 }
 
 button {
@@ -240,6 +306,25 @@ video {
   line-height: 1.7;
 }
 
+@keyframes statusPulse {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.75;
+    box-shadow: 0 0 0 0 var(--pulse-color);
+  }
+
+  55% {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  100% {
+    transform: scale(0.92);
+    opacity: 0.78;
+    box-shadow: 0 0 0 14px rgba(0, 0, 0, 0);
+  }
+}
+
 @media (max-width: 900px) {
   .shell {
     width: min(100% - 1rem, 1200px);
@@ -252,5 +337,10 @@ video {
 
   h1 {
     max-width: 10ch;
+  }
+
+  .stream-badge {
+    width: 100%;
+    justify-content: flex-start;
   }
 }

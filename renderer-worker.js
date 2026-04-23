@@ -1,7 +1,5 @@
 let offscreen = null;
 let ctx = null;
-let outputTrack = null;
-let writer = null;
 let running = false;
 let frameRate = 30;
 let previewEvery = 1;
@@ -18,7 +16,12 @@ self.addEventListener("message", (event) => {
   }
 });
 
-async function startRenderer({ width = 960, height = 540, frameRate: requestedRate = 30, previewEvery: requestedPreviewEvery = 1 }) {
+async function startRenderer({
+  width = 960,
+  height = 540,
+  frameRate: requestedRate = 30,
+  previewEvery: requestedPreviewEvery = 1,
+}) {
   if (!("OffscreenCanvas" in self)) {
     throw new Error("OffscreenCanvas is not available in this worker.");
   }
@@ -36,19 +39,16 @@ async function startRenderer({ width = 960, height = 540, frameRate: requestedRa
     throw new Error("Could not acquire a 2D context for the renderer worker.");
   }
 
-  const generatedOutput = createGeneratedVideoOutput();
-  outputTrack = generatedOutput.track;
-  writer = generatedOutput.writer;
   running = true;
   frameIndex = 0;
   lastFrameTimestamp = -Infinity;
 
-  self.postMessage({ type: "video-track", track: outputTrack }, [outputTrack]);
+  self.postMessage({ type: "renderer-ready" });
   self.requestAnimationFrame(renderFrame);
 }
 
 async function renderFrame(timestamp) {
-  if (!running || !ctx || !offscreen || !writer) {
+  if (!running || !ctx || !offscreen) {
     return;
   }
 
@@ -60,22 +60,6 @@ async function renderFrame(timestamp) {
 
   lastFrameTimestamp = timestamp;
   drawScene(ctx, offscreen, timestamp * 0.001);
-
-  const frame = new VideoFrame(offscreen, {
-    timestamp: Math.round(timestamp * 1000),
-  });
-
-  try {
-    await writer.ready;
-    await writer.write(frame);
-  } catch (error) {
-    frame.close();
-    postError(error);
-    running = false;
-    return;
-  }
-
-  frame.close();
 
   if (frameIndex % previewEvery === 0) {
     const bitmap = offscreen.transferToImageBitmap();
@@ -91,26 +75,6 @@ function postError(error) {
     type: "error",
     message: error?.message || "Unknown renderer worker error.",
   });
-}
-
-function createGeneratedVideoOutput() {
-  if ("VideoTrackGenerator" in self) {
-    const generator = new VideoTrackGenerator();
-    return {
-      track: generator.track,
-      writer: generator.writable.getWriter(),
-    };
-  }
-
-  if ("MediaStreamTrackGenerator" in self) {
-    const generator = new MediaStreamTrackGenerator({ kind: "video" });
-    return {
-      track: generator,
-      writer: generator.writable.getWriter(),
-    };
-  }
-
-  throw new Error("Neither VideoTrackGenerator nor MediaStreamTrackGenerator is available in this worker.");
 }
 
 function drawScene(context, canvas, t) {
@@ -240,11 +204,11 @@ function drawLabels(context, t, width, height) {
   context.save();
   context.fillStyle = "#f5ebdd";
   context.font = "600 28px Chakra Petch";
-  context.fillText("PIP // WORKER FEED", 34, 48);
+  context.fillText("PIP // GENERATIVE FEED", 34, 48);
 
   context.fillStyle = "rgba(243, 232, 216, 0.84)";
   context.font = "500 16px Chakra Petch";
-  context.fillText("OFFSCREENCANVAS -> VIDEO TRACK", 36, 74);
+  context.fillText("SERVICE WORKER VIDEO PIPELINE", 36, 74);
 
   context.fillStyle = "#cef97d";
   context.font = "500 18px Chakra Petch";

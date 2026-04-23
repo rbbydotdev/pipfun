@@ -21,14 +21,15 @@
         <p class="lede">
           The canvas on the left is fully synthetic. The video on the right points
           at a service-worker route that behaves like a real <code>.webm</code>
-          file while the page keeps feeding it fresh encoded chunks. There is also
-          a second experimental path that uses the Screen Capture API to grab this
-          tab and isolate the <code>Source Canvas</code>.
+          file while the page keeps feeding it fresh encoded chunks.
         </p>
 
         <div class="controls">
-          <button id="startButton" class="primary">Worker Stream</button>
-          <button id="screenButton" class="accent">Screen Capture Canvas</button>
+          <div id="workerBadge" class="stream-badge" data-state="warming" aria-live="polite">
+            <span class="stream-badge__dot" aria-hidden="true"></span>
+            <span class="stream-badge__eyebrow">Worker Feed</span>
+            <span id="workerFeedStatus" class="stream-badge__value">booting</span>
+          </div>
           <button id="pipButton">Open PiP</button>
           <button id="resetButton">Rebuild Stream</button>
         </div>
@@ -57,7 +58,7 @@
         </dl>
 
         <p id="statusMessage" class="status-message">
-          Serve this directory on <code>localhost</code>, then start the stream.
+          Serve this directory on <code>localhost</code>. The worker feed starts automatically.
         </p>
       </section>
 
@@ -80,6 +81,7 @@
             muted
             autoplay
             playsinline
+            webkit-playsinline
             controls
             preload="auto"
           ></video>
@@ -91,11 +93,6 @@
           The default path is the service-worker-backed URL. If the browser
           refuses to decode the live WebM stream, the demo falls back to the
           direct canvas <code>MediaStream</code> so PiP still works.
-        </p>
-        <p>
-          The screen-capture path is Chromium-only in practice. For the clean
-          result, choose <code>This Tab</code> in the picker so the browser can
-          apply element or region capture to the canvas.
         </p>
       </section>
     </main>

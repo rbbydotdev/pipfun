@@ -1,7 +1,7 @@
 const sourceCanvas = document.querySelector("#sourceCanvas");
 const streamVideo = document.querySelector("#streamVideo");
-const startButton = document.querySelector("#startButton");
-const screenButton = document.querySelector("#screenButton");
+const workerBadge = document.querySelector("#workerBadge");
+const workerFeedStatus = document.querySelector("#workerFeedStatus");
 const pipButton = document.querySelector("#pipButton");
 const resetButton = document.querySelector("#resetButton");
 const modeValue = document.querySelector("#modeValue");
@@ -17,17 +17,33 @@ const ctx = sourceCanvas.getContext("2d");
 pipVideo.muted = true;
 pipVideo.autoplay = true;
 pipVideo.playsInline = true;
+pipVideo.setAttribute("playsinline", "");
+pipVideo.setAttribute("webkit-playsinline", "");
+pipVideo.setAttribute("aria-hidden", "true");
 pipVideo.preload = "auto";
+Object.assign(pipVideo.style, {
+  position: "fixed",
+  right: "0.5rem",
+  bottom: "0.5rem",
+  width: "2px",
+  height: "2px",
+  opacity: "0.01",
+  pointerEvents: "none",
+  background: "transparent",
+});
+const coarsePointerQuery =
+  typeof window.matchMedia === "function" ? window.matchMedia("(pointer: coarse)") : null;
+const hoverNoneQuery =
+  typeof window.matchMedia === "function" ? window.matchMedia("(hover: none)") : null;
 
 const state = {
   animationFrame: 0,
   fpsFrameCount: 0,
   fpsSampleTime: 0,
   sourceStream: null,
-  displayStream: null,
-  workerVideoTrack: null,
   rendererWorker: null,
   rendererReady: null,
+  workerReady: false,
   registration: null,
   controller: null,
   recorder: null,
@@ -40,7 +56,6 @@ const state = {
   running: false,
   tearingDown: false,
   playbackMode: "idle",
-  activeStartMode: "idle",
   renderSource: "page",
 };
 
@@ -49,23 +64,14 @@ const RECORDER_CANDIDATES = [
   "video/webm;codecs=vp8",
   "video/webm",
 ];
+const SERVICE_WORKER_RELOAD_KEY = "pipfun-sw-reload";
 
 initialize();
 
 function initialize() {
-  startButton.addEventListener("click", () => {
-    startWorkerStream().catch((error) => {
-      console.error(error);
-      setStatus(error.message);
-    });
-  });
-
-  screenButton.addEventListener("click", () => {
-    startScreenCapture().catch((error) => {
-      console.error(error);
-      setStatus(error.message);
-    });
-  });
+  if (!pipVideo.isConnected) {
+    document.body.appendChild(pipVideo);
+  }
 
   pipButton.addEventListener("click", () => {
     openPiP().catch((error) => {
@@ -91,39 +97,48 @@ function initialize() {
   setMetric(workerValue, "not registered");
   setMetric(recorderValue, pickRecorderMimeType() ? "ready" : "unsupported");
   setMetric(fpsValue, "warming");
-  setStatus("Canvas animation is already running. Start the recorder when you want the video element to attach.");
+  setWorkerFeedState("warming", "booting");
+  setStatus("Canvas animation is already running. The worker feed will attach automatically.");
   renderFrame(0);
-
-  if (new URLSearchParams(window.location.search).get("autostart") === "1") {
+  window.requestAnimationFrame(() => {
     startWorkerStream().catch((error) => {
       console.error(error);
+      setWorkerFeedState("error", "error");
       setStatus(error.message);
     });
-  }
+  });
 }
 
 function updateControls() {
-  const disableLaunch = state.starting || state.running;
-  startButton.disabled = disableLaunch;
-  screenButton.disabled = disableLaunch;
   pipButton.disabled = !state.running;
-  resetButton.disabled = !state.running;
+  resetButton.disabled = state.starting;
+  resetButton.textContent = state.running ? "Rebuild Stream" : "Start Feed";
+}
+
+function prefersDirectMobileStream() {
+  return (
+    Boolean(coarsePointerQuery?.matches) ||
+    Boolean(hoverNoneQuery?.matches) ||
+    navigator.maxTouchPoints > 0 ||
+    getViewportWidth() <= 900
+  );
+}
+
+function getViewportWidth() {
+  return window.visualViewport?.width || window.innerWidth || document.documentElement.clientWidth;
 }
 
 function setMetric(node, value) {
   node.textContent = value;
 }
 
-function setStatus(message) {
-  statusMessage.textContent = message;
+function setWorkerFeedState(feedState, label) {
+  workerBadge.dataset.state = feedState;
+  workerFeedStatus.textContent = label;
 }
 
-function describeError(error, fallback = "Unknown error.") {
-  if (error && typeof error.message === "string" && error.message) {
-    return error.message;
-  }
-
-  return fallback;
+function setStatus(message) {
+  statusMessage.textContent = message;
 }
 
 function deferred() {
@@ -165,20 +180,8 @@ async function createSourceStream() {
 }
 
 async function createWorkerSourceStream() {
-  if (state.sourceStream) {
-    return state.sourceStream;
-  }
-
-  const videoTrack = await ensureRendererWorkerTrack();
-  state.sourceStream = new MediaStream([videoTrack]);
-  return state.sourceStream;
-}
-
-function isScreenCaptureSupported() {
-  return (
-    "mediaDevices" in navigator &&
-    typeof navigator.mediaDevices.getDisplayMedia === "function"
-  );
+  await ensureRendererWorker();
+  return createSourceStream();
 }
 
 async function ensureServiceWorker() {
@@ -213,9 +216,19 @@ async function ensureServiceWorker() {
     state.registration.waiting;
 
   if (!navigator.serviceWorker.controller) {
+    if (!sessionStorage.getItem(SERVICE_WORKER_RELOAD_KEY)) {
+      sessionStorage.setItem(SERVICE_WORKER_RELOAD_KEY, "1");
+      setMetric(workerValue, "arming control");
+      setWorkerFeedState("warming", "arming");
+      setStatus("The service worker was just installed. Reloading once so the live worker feed can bind to the generated video path.");
+      window.location.reload();
+      return new Promise(() => {});
+    }
+
     throw new Error("The service worker is installed, but this page is not controlled yet.");
   }
 
+  sessionStorage.removeItem(SERVICE_WORKER_RELOAD_KEY);
   setMetric(workerValue, "active + controlling");
   return state.controller;
 }
@@ -242,13 +255,24 @@ async function startWorkerStream() {
   }
 
   state.starting = true;
-  state.activeStartMode = "worker";
   state.renderSource = "worker";
+  setWorkerFeedState("warming", "arming");
   updateControls();
   setStatus("Preparing the renderer worker and capture stream.");
 
   try {
     await createWorkerSourceStream();
+
+    if (prefersDirectMobileStream()) {
+      await useDirectStreamMode({
+        modeLabel: "direct mobile stream",
+        badgeLabel: "mobile direct",
+        statusMessage:
+          "Mobile uses the direct canvas MediaStream path so playback and Picture-in-Picture stay reliable.",
+      });
+      return;
+    }
+
     state.mimeType = pickRecorderMimeType();
 
     if (!state.mimeType) {
@@ -293,74 +317,11 @@ async function startWorkerStream() {
 
     state.running = true;
     setMetric(modeValue, state.playbackMode);
+    setWorkerFeedState("live", "live");
     setStatus("The video element is live. Frames are being rendered in the dedicated worker and served through the fake video URL.");
   } catch (error) {
     console.warn("Falling back to direct MediaStream:", error);
     await fallbackToDirectStream(error);
-  } finally {
-    state.starting = false;
-    updateControls();
-  }
-}
-
-async function startScreenCapture() {
-  if (state.starting || state.running) {
-    return;
-  }
-
-  if (!isScreenCaptureSupported()) {
-    throw new Error("This browser does not expose navigator.mediaDevices.getDisplayMedia().");
-  }
-
-  if (!window.isSecureContext) {
-    throw new Error("Screen capture requires a secure context such as http://localhost or https://.");
-  }
-
-  state.starting = true;
-  state.activeStartMode = "screen";
-  updateControls();
-
-  setMetric(modeValue, "screen picker");
-  setMetric(pathValue, "pick This Tab");
-  setMetric(workerValue, "not in use");
-  setMetric(recorderValue, "screen capture api");
-  setStatus("Choose This Tab in the browser picker for a clean capture of the Source Canvas.");
-
-  try {
-    const displayStream = await navigator.mediaDevices.getDisplayMedia({
-      video: {
-        frameRate: { ideal: 30, max: 60 },
-      },
-      audio: false,
-      preferCurrentTab: true,
-      selfBrowserSurface: "include",
-      surfaceSwitching: "include",
-      systemAudio: "exclude",
-    });
-
-    const [track] = displayStream.getVideoTracks();
-
-    if (!track) {
-      throw new Error("Screen capture returned no video track.");
-    }
-
-    track.addEventListener("ended", handleDisplayCaptureEnded, { once: true });
-    state.displayStream = displayStream;
-
-    const result = await configureDisplayCaptureTrack(track);
-
-    state.playbackMode = result.modeLabel;
-    setMetric(modeValue, result.modeLabel);
-    setMetric(pathValue, result.pathLabel);
-    setMetric(recorderValue, result.recorderLabel);
-
-    await attachMediaStream(displayStream);
-
-    state.running = true;
-    setStatus(result.statusMessage);
-  } catch (error) {
-    await teardownStream();
-    throw error;
   } finally {
     state.starting = false;
     updateControls();
@@ -384,31 +345,45 @@ async function attachMediaStream(stream) {
 }
 
 async function fallbackToDirectStream(reason) {
-  state.renderSource = "page";
+  await useDirectStreamMode({
+    modeLabel: "direct MediaStream fallback",
+    badgeLabel: "direct fallback",
+    statusMessage:
+      `The service-worker path was not accepted by this browser (${reason.message}). The demo switched to the direct canvas MediaStream so PiP still works.`,
+  });
+}
 
+async function useDirectStreamMode({
+  modeLabel,
+  badgeLabel,
+  statusMessage,
+}) {
   if (state.recorder && state.recorder.state !== "inactive") {
     state.recorder.stop();
   }
 
   safePostToWorker({ type: "stream-end", streamId: state.streamId });
-  stopStream(state.sourceStream);
-  state.sourceStream = null;
-  state.workerVideoTrack = null;
-  await stopRendererWorker();
-  await createSourceStream();
 
-  state.playbackMode = "direct MediaStream fallback";
+  if (!state.sourceStream) {
+    if (!state.workerReady) {
+      state.renderSource = "page";
+      await stopRendererWorker();
+    }
+
+    await createSourceStream();
+  }
+
+  state.playbackMode = modeLabel;
   setMetric(modeValue, state.playbackMode);
   setMetric(pathValue, "canvas.captureStream()");
-  setMetric(workerValue, "worker route bypassed");
+  setMetric(workerValue, state.workerReady ? "active + direct capture" : "worker route bypassed");
   setMetric(recorderValue, "bypassed");
+  setWorkerFeedState("fallback", badgeLabel);
 
   await attachMediaStream(state.sourceStream);
 
   state.running = true;
-  setStatus(
-    `The service-worker path was not accepted by this browser (${reason.message}). The demo switched to the direct canvas MediaStream so PiP still works.`,
-  );
+  setStatus(statusMessage);
 }
 
 async function restartStream() {
@@ -416,16 +391,9 @@ async function restartStream() {
     return;
   }
 
-  const restartMode = state.activeStartMode;
   setStatus("Stopping the current video binding and rebuilding the stream.");
   await teardownStream();
   updateControls();
-
-  if (restartMode === "screen") {
-    await startScreenCapture();
-    return;
-  }
-
   await startWorkerStream();
 }
 
@@ -442,7 +410,6 @@ async function teardownStream() {
       }
     }
 
-    stopStream(state.displayStream);
     stopStream(state.sourceStream);
     await stopRendererWorker();
 
@@ -450,8 +417,6 @@ async function teardownStream() {
     resetVideoElement(pipVideo);
 
     state.sourceStream = null;
-    state.displayStream = null;
-    state.workerVideoTrack = null;
     state.recorder = null;
     state.streamId = "";
     state.streamPath = "";
@@ -460,13 +425,13 @@ async function teardownStream() {
     state.firstChunkGate = null;
     state.running = false;
     state.playbackMode = "idle";
-    state.activeStartMode = "idle";
     state.renderSource = "page";
 
     setMetric(modeValue, "idle");
     setMetric(pathValue, "pending");
     setMetric(workerValue, state.controller ? "standby" : "not registered");
     setMetric(recorderValue, pickRecorderMimeType() ? "ready" : "unsupported");
+    setWorkerFeedState("idle", "offline");
   } finally {
     state.tearingDown = false;
   }
@@ -505,9 +470,9 @@ async function handleRecorderChunk(event) {
     });
 }
 
-async function ensureRendererWorkerTrack() {
-  if (state.workerVideoTrack) {
-    return state.workerVideoTrack;
+async function ensureRendererWorker() {
+  if (state.workerReady) {
+    return;
   }
 
   const ready = deferred();
@@ -528,16 +493,16 @@ async function ensureRendererWorkerTrack() {
     previewEvery: 1,
   });
 
-  return withTimeout(ready.promise, 4000, "Renderer worker did not produce a video track.");
+  await withTimeout(ready.promise, 4000, "Renderer worker did not start rendering.");
 }
 
 function handleRendererWorkerMessage(event) {
   const data = event.data || {};
 
-  if (data.type === "video-track") {
-    state.workerVideoTrack = data.track;
+  if (data.type === "renderer-ready") {
+    state.workerReady = true;
     if (state.rendererReady) {
-      state.rendererReady.resolve(data.track);
+      state.rendererReady.resolve();
       state.rendererReady = null;
     }
     return;
@@ -557,6 +522,7 @@ function handleRendererWorkerMessage(event) {
     }
 
     console.error(error);
+    setWorkerFeedState("error", "error");
     setStatus(`Renderer worker error: ${error.message}`);
   }
 }
@@ -571,6 +537,7 @@ function handleRendererWorkerError(event) {
   }
 
   console.error(error);
+  setWorkerFeedState("error", "error");
   setStatus(`Renderer worker error: ${error.message}`);
 }
 
@@ -604,21 +571,55 @@ async function stopRendererWorker() {
     state.rendererReady.reject(new Error("Renderer worker stopped."));
     state.rendererReady = null;
   }
+
+  state.workerReady = false;
 }
 
 async function openPiP() {
-  if (!document.pictureInPictureEnabled) {
+  const target = getPictureInPictureTarget();
+  const supportsStandardPiP =
+    Boolean(document.pictureInPictureEnabled) &&
+    typeof target.requestPictureInPicture === "function";
+  const supportsWebKitPiP = canUseWebKitPiP(target);
+
+  if (!supportsStandardPiP && !supportsWebKitPiP) {
     throw new Error("Picture-in-Picture is not available in this browser.");
   }
 
-  if (pipVideo.readyState < 2 && !pipVideo.srcObject) {
+  if (target.readyState < 2 && !target.srcObject) {
     throw new Error("The PiP source video is not ready yet.");
   }
 
-  await pipVideo.play();
-  await pipVideo.requestPictureInPicture();
+  await target.play();
+
+  if (supportsStandardPiP) {
+    await target.requestPictureInPicture();
+  } else {
+    target.webkitSetPresentationMode("picture-in-picture");
+  }
+
   setStatus(
-    "Picture-in-Picture window opened from a detached backing video, so scrolling the preview offscreen should no longer interrupt playback.",
+    target === streamVideo
+      ? "Picture-in-Picture opened from the visible video element."
+      : "Picture-in-Picture opened from the detached backing video.",
+  );
+}
+
+function getPictureInPictureTarget() {
+  if (prefersDirectMobileStream()) {
+    return streamVideo;
+  }
+
+  return canUseWebKitPiP(pipVideo) || typeof pipVideo.requestPictureInPicture === "function"
+    ? pipVideo
+    : streamVideo;
+}
+
+function canUseWebKitPiP(video) {
+  return (
+    typeof video.webkitSupportsPresentationMode === "function" &&
+    video.webkitSupportsPresentationMode("picture-in-picture") &&
+    typeof video.webkitSetPresentationMode === "function"
   );
 }
 
@@ -644,8 +645,9 @@ async function attachUrlToVideoElement(video, url) {
   video.srcObject = null;
   video.src = url;
   video.load();
+  const readiness = waitForVideoReadiness(video, 4500);
   await video.play();
-  await waitForVideoReadiness(video, 4500);
+  await readiness;
 }
 
 function resetVideoElement(video) {
@@ -655,88 +657,18 @@ function resetVideoElement(video) {
   video.load();
 }
 
-async function configureDisplayCaptureTrack(track) {
-  const failures = [];
-
-  if (canUseElementCapture(track)) {
-    try {
-      const restrictionTarget = await RestrictionTarget.fromElement(sourceCanvas);
-      await track.restrictTo(restrictionTarget);
-
-      return {
-        modeLabel: "screen capture + element capture",
-        pathLabel: "getDisplayMedia() -> restrictTo(sourceCanvas)",
-        recorderLabel: "screen capture api",
-        statusMessage:
-          "The browser is self-capturing this tab and restricting the feed to the Source Canvas. Open PiP to float the isolated canvas.",
-      };
-    } catch (error) {
-      failures.push(`Element Capture missed: ${describeError(error)}`);
-    }
-  }
-
-  if (canUseRegionCapture(track)) {
-    try {
-      const cropTarget = await CropTarget.fromElement(sourceCanvas);
-      await track.cropTo(cropTarget);
-
-      return {
-        modeLabel: "screen capture + region crop",
-        pathLabel: "getDisplayMedia() -> cropTo(sourceCanvas)",
-        recorderLabel: "screen capture api",
-        statusMessage:
-          "The browser is self-capturing this tab and cropping the feed to the Source Canvas. Open PiP to float the cropped canvas.",
-      };
-    } catch (error) {
-      failures.push(`Region Capture missed: ${describeError(error)}`);
-    }
-  }
-
-  const prefix = failures.length > 0 ? `${failures.join(" ")} ` : "";
-
-  return {
-    modeLabel: "screen capture + raw surface",
-    pathLabel: "getDisplayMedia() raw shared surface",
-    recorderLabel: "screen capture api",
-    statusMessage:
-      `${prefix}The browser could not isolate the Source Canvas, so the raw shared surface is streaming instead. ` +
-      "If you do not see just the canvas, rerun this mode and choose This Tab in a Chromium browser with Element or Region Capture support.",
-  };
-}
-
-function canUseElementCapture(track) {
-  return (
-    "RestrictionTarget" in window &&
-    typeof RestrictionTarget.fromElement === "function" &&
-    typeof track.restrictTo === "function"
-  );
-}
-
-function canUseRegionCapture(track) {
-  return (
-    "CropTarget" in window &&
-    typeof CropTarget.fromElement === "function" &&
-    typeof track.cropTo === "function"
-  );
-}
-
-function handleDisplayCaptureEnded() {
-  if (state.tearingDown || state.activeStartMode !== "screen" || !state.running) {
-    return;
-  }
-
-  teardownStream()
-    .then(() => {
-      setStatus("The shared tab or window stopped. Start Screen Capture Canvas again to reopen the floating feed.");
-      updateControls();
-    })
-    .catch((error) => {
-      console.error(error);
-    });
-}
-
 function waitForVideoReadiness(target, timeoutMs) {
   return new Promise((resolve, reject) => {
+    if (target.error) {
+      reject(new Error(target.error.message || "media error"));
+      return;
+    }
+
+    if (target.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      resolve("readyState");
+      return;
+    }
+
     const timeoutId = window.setTimeout(() => {
       cleanup();
       reject(new Error("timed out"));
@@ -744,7 +676,7 @@ function waitForVideoReadiness(target, timeoutMs) {
 
     function cleanup() {
       window.clearTimeout(timeoutId);
-      for (const eventName of ["loadeddata", "canplay", "playing", "error"]) {
+      for (const eventName of ["loadedmetadata", "loadeddata", "canplay", "playing", "error"]) {
         target.removeEventListener(eventName, onEvent);
       }
     }
@@ -752,13 +684,13 @@ function waitForVideoReadiness(target, timeoutMs) {
     function onEvent(event) {
       cleanup();
       if (event.type === "error") {
-        reject(new Error(event.type));
+        reject(new Error(target.error?.message || event.type));
       } else {
         resolve(event.type);
       }
     }
 
-    for (const eventName of ["loadeddata", "canplay", "playing", "error"]) {
+    for (const eventName of ["loadedmetadata", "loadeddata", "canplay", "playing", "error"]) {
       target.addEventListener(eventName, onEvent, { once: true });
     }
   });
